@@ -1,27 +1,43 @@
-workflow:
-  rules:
-    - if: '$CI_COMMIT_TAG =~ /^((\d+\.\d+\.\d+)|latest)$/'
-    - when: never
-
 stages:
   - build
-  - deploy
+  - deploy_test
+  - deploy_prod
 
 variables:
-  DOCKER_HOST: "tcp://docker:2375"
-  DOCKER_TLS_CERTDIR: ""
   IMAGE_NAME: "$REGISTRY_DOMAIN/development/firmaec/firmadigital-servicio/firmadigital-servicio"
-  DOCKER_DRIVER: overlay2
+  RELEASE_OR_REBUILD_REGEX: '/^\d+\.\d+\.\d+(-r\d+)?$/'
+  CANDIDATE_REGEX: '/^\d+\.\d+\.\d+-rc\.\d+$/'
   GIT_SUBMODULE_STRATEGY: normal
-  MAVEN_OPTS: "-Dmaven.repo.local=.m2/repository"
+  STORAGE_DRIVER: overlay
+  BUILDAH_ISOLATION: chroot 
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_TAG =~ $RELEASE_OR_REBUILD_REGEX'
+      variables:
+        IMAGE_TAG: "$CI_COMMIT_TAG"
+        PUSH_LATEST: "true"
+    - if: '$CI_COMMIT_TAG =~ $CANDIDATE_REGEX'
+      variables:
+        IMAGE_TAG: "$CI_COMMIT_TAG"
+        PUSH_LATEST: "false"
+    - if: '$CI_COMMIT_BRANCH'
+      variables:
+        IMAGE_TAG: "$CI_COMMIT_REF_SLUG"
+        PUSH_LATEST: "false"
 
 build_and_push:
   stage: build
-  image: docker:29.6.0-cli
-  services:
-    - name: docker:29.6.0-dind
+  image: quay.io/buildah/stable:latest
   tags:
-    - shared
+    - docker
+    - image-build
+    - unprivileged
+  rules:
+    - if: '$CI_COMMIT_TAG =~ $RELEASE_OR_REBUILD_REGEX || $CI_COMMIT_TAG =~ $CANDIDATE_REGEX'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_COMMIT_BRANCH != "develop"'
+      when: manual
   cache:
     key:
       files:
@@ -30,22 +46,31 @@ build_and_push:
       - .m2/repository
     policy: pull-push
   before_script:
-    - apk add --no-cache ca-certificates gettext
-    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - dnf install -y ca-certificates gettext
     - mkdir -p .m2/repository
+    - cp "$INTERNAL_CA_CERT" /etc/pki/ca-trust/source/anchors/internal-ca.crt
+    - update-ca-trust
+    - buildah login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
   script:
     - cp "$INTERNAL_CA_CERT" ./.gitlab-ci/variables/main-domain.pem
     - cp "$OLD_INTERNAL_CA_CERT" ./.gitlab-ci/variables/old-main-domain.pem
     - export MAVEN_USERNAME=$MAVEN_USERNAME
     - export MAVEN_PASSWORD=$MAVEN_PASSWORD
     - envsubst < .gitlab-ci/variables/settings.xml.template > .gitlab-ci/variables/settings.xml
+    - buildah info | grep -i graphDriverName || true
     - |
-      docker build --no-cache --provenance=false --platform linux/amd64 \
-      --build-arg MAVEN_REPO=.m2/repository \
+      buildah build --format docker \
+      --platform linux/amd64 \
+      -v $CI_PROJECT_DIR/.m2/repository:/root/.m2/repository:Z \
       --build-arg MAIN_DOMAIN_ARG=$MAIN_DOMAIN \
-      --secret id=maven-settings,src=./.gitlab-ci/variables/settings.xml \
-      -t "$IMAGE_NAME:$CI_COMMIT_TAG" .
-    - docker push $IMAGE_NAME:$CI_COMMIT_TAG
+      --secret id=maven-settings,src=$CI_PROJECT_DIR/.gitlab-ci/variables/settings.xml \
+      -t "$IMAGE_NAME:$IMAGE_TAG" .
+    - buildah push "$IMAGE_NAME:$IMAGE_TAG"
+    - |
+      if [ "$PUSH_LATEST" = "true" ]; then
+        buildah tag "$IMAGE_NAME:$IMAGE_TAG" "$IMAGE_NAME:latest"
+        buildah push "$IMAGE_NAME:latest"
+      fi
 
 .ssh_deploy_template: &ssh_setup
   image: alpine:3.19
@@ -53,96 +78,69 @@ build_and_push:
     - shared
   before_script:
     - set -euo pipefail
-    # Install SSH client
     - apk add --no-cache openssh-client gettext util-linux
-    # Start SSH agent and load the private key variable securely
     - eval $(ssh-agent -s)
     - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
-    # Create the secure .ssh directory and disable strict host checking for automation
     - mkdir -p ~/.ssh
     - chmod 700 ~/.ssh
     - echo -e "Host *\n\tStrictHostKeyChecking no\n\n" > ~/.ssh/config
 
+.deploy_script_template: &deploy_script
+  - set -euo pipefail
+  - RANDOM_ID=$(uuidgen)
+  # Use the workflow-defined IMAGE_TAG directly
+  - export IMAGE_NAME=$IMAGE_NAME
+  - export IMAGE_TAG=$IMAGE_TAG
+
+  - export DB_USER=$DB_USER
+  - export DB_PASSWORD=$DB_PASSWORD
+  - export DB_HOST=$DB_HOST
+  - export DB_PORT=$DB_PORT
+  - export DB_NAME=$DB_NAME
+
+  - envsubst < .gitlab-ci/templates/firmadigital-servicio.container.template > firmadigital-servicio.container.tmp
+  - envsubst < .gitlab-ci/templates/firmadigital-servicio.env.template > firmadigital-servicio.env.tmp
+
+  - scp .gitlab-ci/templates/firmadigital-network.network.template sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-network-$RANDOM_ID.network
+  - scp firmadigital-servicio.container.tmp sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-servicio-$RANDOM_ID.container
+  - scp firmadigital-servicio.env.tmp sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-servicio-$RANDOM_ID.env
+  - |
+      ssh sdlc-bot@$CONTAINER_HOST "
+        systemctl --user disable firmadigital-servicio --now || true &&
+        mkdir -p ~/.config/containers/systemd/firmadigital-servicio || true &&
+        cp /tmp/firmadigital-network-$RANDOM_ID.network /home/sdlc-bot/.config/containers/systemd/firmadigital-network.network &&
+        cp /tmp/firmadigital-servicio-$RANDOM_ID.container /home/sdlc-bot/.config/containers/systemd/firmadigital-servicio.container &&
+        cp /tmp/firmadigital-servicio-$RANDOM_ID.env /home/sdlc-bot/.config/containers/systemd/firmadigital-servicio/.env &&
+        podman login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY &&
+        podman pull $IMAGE_NAME:$IMAGE_TAG &&
+        systemctl --user daemon-reload &&
+        systemctl --user start firmadigital-servicio
+      "
+
 deploy_to_test:
-  stage: deploy
+  stage: deploy_test
   <<: *ssh_setup
   environment:
     name: test
+  needs:
+    - job: build_and_push
   rules:
-    - if: '$CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/'
+    - if: '$CI_COMMIT_TAG =~ $RELEASE_OR_REBUILD_REGEX || $CI_COMMIT_TAG =~ $CANDIDATE_REGEX'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_COMMIT_BRANCH != "develop"'
+      when: manual
   script:
-    - set -euo pipefail
-    - RANDOM_ID=$(uuidgen)
-    # Export GitLab CI variables so envsubst can access them
-    - export IMAGE_NAME=$IMAGE_NAME
-    - export IMAGE_TAG=$CI_COMMIT_TAG
+    - *deploy_script
 
-    - export DB_USER=$DB_USER
-    - export DB_PASSWORD=$DB_PASSWORD
-    - export DB_HOST=$DB_HOST
-    - export DB_PORT=$DB_PORT
-    - export DB_NAME=$DB_NAME
-
-    # Now envsubst will replace ${VARIABLE} with exported values
-    - envsubst < .gitlab-ci/templates/firmadigital-servicio.container.template > firmadigital-servicio.container.tmp
-    - envsubst < .gitlab-ci/templates/firmadigital-servicio.env.template > firmadigital-servicio.env.tmp
-
-    # Copy substituted files to test server
-    - scp .gitlab-ci/templates/firmadigital-network.network.template sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-network-$RANDOM_ID.network
-    - scp firmadigital-servicio.container.tmp sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-servicio-$RANDOM_ID.container
-    - scp firmadigital-servicio.env.tmp sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-servicio-$RANDOM_ID.env
-    # Execute commands remotely on your Test server via SSH
-    - |
-      ssh sdlc-bot@$CONTAINER_HOST "
-        systemctl --user disable firmadigital-servicio --now || true &&
-        mkdir -p ~/.config/containers/systemd/firmadigital-servicio || true &&
-        cp /tmp/firmadigital-network-$RANDOM_ID.network /home/sdlc-bot/.config/containers/systemd/firmadigital-network.network &&
-        cp /tmp/firmadigital-servicio-$RANDOM_ID.container /home/sdlc-bot/.config/containers/systemd/firmadigital-servicio.container &&
-        cp /tmp/firmadigital-servicio-$RANDOM_ID.env /home/sdlc-bot/.config/containers/systemd/firmadigital-servicio/.env &&
-        podman login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY &&
-        podman pull $IMAGE_NAME:$CI_COMMIT_TAG &&
-        systemctl --user daemon-reload &&
-        systemctl --user start firmadigital-servicio
-      "
 deploy_to_prod:
-  stage: deploy
+  stage: deploy_prod
   <<: *ssh_setup
   environment:
     name: production
+  needs:
+    - job: deploy_to_test
   rules:
-    - if: '$CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/'
-  when: manual
+    - if: '$CI_COMMIT_TAG =~ $RELEASE_OR_REBUILD_REGEX'
+      when: manual
   script:
-    - set -euo pipefail
-    - RANDOM_ID=$(uuidgen)
-    # Export GitLab CI variables so envsubst can access them
-    - export IMAGE_NAME=$IMAGE_NAME
-    - export IMAGE_TAG=$CI_COMMIT_TAG
-
-    - export DB_USER=$DB_USER
-    - export DB_PASSWORD=$DB_PASSWORD
-    - export DB_HOST=$DB_HOST
-    - export DB_PORT=$DB_PORT
-    - export DB_NAME=$DB_NAME
-
-    # Now envsubst will replace ${VARIABLE} with exported values
-    - envsubst < .gitlab-ci/templates/firmadigital-servicio.container.template > firmadigital-servicio.container.tmp
-    - envsubst < .gitlab-ci/templates/firmadigital-servicio.env.template > firmadigital-servicio.env.tmp
-
-    # Copy substituted files to test server
-    - scp .gitlab-ci/templates/firmadigital-network.network.template sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-network-$RANDOM_ID.network
-    - scp firmadigital-servicio.container.tmp sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-servicio-$RANDOM_ID.container
-    - scp firmadigital-servicio.env.tmp sdlc-bot@$CONTAINER_HOST:/tmp/firmadigital-servicio-$RANDOM_ID.env
-    # Execute commands remotely on your Test server via SSH
-    - |
-      ssh sdlc-bot@$CONTAINER_HOST "
-        systemctl --user disable firmadigital-servicio --now || true &&
-        mkdir -p ~/.config/containers/systemd/firmadigital-servicio || true &&
-        cp /tmp/firmadigital-network-$RANDOM_ID.network /home/sdlc-bot/.config/containers/systemd/firmadigital-network.network &&
-        cp /tmp/firmadigital-servicio-$RANDOM_ID.container /home/sdlc-bot/.config/containers/systemd/firmadigital-servicio.container &&
-        cp /tmp/firmadigital-servicio-$RANDOM_ID.env /home/sdlc-bot/.config/containers/systemd/firmadigital-servicio/.env &&
-        podman login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY &&
-        podman pull $IMAGE_NAME:$CI_COMMIT_TAG &&
-        systemctl --user daemon-reload &&
-        systemctl --user start firmadigital-servicio
-      "
+    - *deploy_script

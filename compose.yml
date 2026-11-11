@@ -6,7 +6,6 @@ services:
       context: .
       args:
         MAIN_DOMAIN_ARG: ${MAIN_DOMAIN_ARG}
-        MAVEN_REPO: ${MAVEN_REPO}
       secrets:
         - maven-settings
     container_name: firmadigital-servicio

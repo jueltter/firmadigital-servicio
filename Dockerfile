@@ -1,22 +1,9 @@
 ################################################################################
 
-# Create a stage for downloading libs.
-FROM alpine:3.24 AS libs
-
-WORKDIR /libs
-
-RUN wget -q https://jdbc.postgresql.org/download/postgresql-42.2.2.jar -O postgresql-42.2.2.jar
-    
-################################################################################
-
 # Create a stage for building the application artifact.
-FROM maven:3.9.2-eclipse-temurin-17 AS package
-
-ARG MAVEN_REPO
-RUN echo "MAVEN_REPO: $MAVEN_REPO"
+FROM docker.io/library/maven:3.9.2-eclipse-temurin-17 AS package
 
 ARG MAIN_DOMAIN_ARG
-RUN echo "MAIN_DOMAIN_ARG: $MAIN_DOMAIN_ARG"
 
 # Copy the internal registry certificate to the container
 COPY .gitlab-ci/variables/main-domain.pem /tmp/main-domain.pem
@@ -27,7 +14,19 @@ RUN keytool -importcert -trustcacerts -keystore $JAVA_HOME/lib/security/cacerts 
 
 WORKDIR /build
 
+# Copy the project descriptor
 COPY firmadigital-servicio/pom.xml ./pom.xml
+
+# Download dependencies
+RUN --mount=type=secret,id=maven-settings \
+    --mount=type=cache,target=/root/.m2/repository \
+    mvn -B dependency:copy -Dartifact=org.postgresql:postgresql:42.2.2 -DoutputDirectory=. \
+    && mvn -B -s /run/secrets/maven-settings dependency:get \
+    -DremoteRepositories=gitlab-maven::default::https://$MAIN_DOMAIN_ARG/api/v4/projects/44/packages/maven \
+    -Dartifact=ec.gob.firmadigital:libreria:5.2.0-SNAPSHOT \
+    && mvn -B dependency:go-offline -DskipTests
+
+# Copy the source code
 COPY firmadigital-servicio/src ./src
 
 # Change database configuration for Payara Micro
@@ -35,17 +34,16 @@ COPY .gitlab-ci/container/persistence.xml src/main/resources/META-INF/persistenc
 COPY .gitlab-ci/container/orm.xml src/main/resources/META-INF/orm.xml
 RUN find src/main/java -type f -name "*.java" -exec sed -i 's|lookup = "java:/FirmaDigitalDS"|lookup = "java/FirmaDigitalDS"|g' {} +
 
-RUN --mount=type=secret,id=maven-settings,target=/root/.m2/settings.xml \
-    --mount=type=bind,source=${MAVEN_REPO},target=/root/.m2/repository,rw \
-    mvn -B -s /root/.m2/settings.xml dependency:get \
-    -DremoteRepositories=gitlab-maven::default::https://$MAIN_DOMAIN_ARG/api/v4/projects/44/packages/maven \
-    -Dartifact=ec.gob.firmadigital:libreria:5.2.0-SNAPSHOT \
-    && mvn -B package -DskipTests
+# Build the application artifact
+RUN --mount=type=cache,target=/root/.m2/repository \
+    mvn -B package -DskipTests
 
 ################################################################################
 
 # Final stage.
-FROM payara/micro:6.2025.11-jdk17
+FROM docker.io/payara/micro:6.2025.11-jdk17
+
+USER payara
 
 # Set the timezone environment variable
 ENV TZ=America/Guayaquil
@@ -76,7 +74,7 @@ ENV JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=/opt/payara/custom-truststore.
 COPY --chown=payara:payara .gitlab-ci/container/post-boot.asadmin /opt/payara/post-boot.asadmin
 
 # Copy postgresql JDBC driver and explicitly grant ownership to payara
-COPY --from=libs --chown=payara:payara libs/postgresql-42.2.2.jar /opt/payara/lib/postgresql-42.2.2.jar
+COPY --from=package --chown=payara:payara build/postgresql-42.2.2.jar /opt/payara/lib/postgresql-42.2.2.jar
 
 # Copy the native Java health check script
 COPY --chown=payara:payara .gitlab-ci/container/HealthCheck.java /opt/payara/HealthCheck.java
