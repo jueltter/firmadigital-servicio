@@ -29,10 +29,11 @@ RUN --mount=type=secret,id=maven-settings \
 # Copy the source code
 COPY firmadigital-servicio/src ./src
 
-# Change database configuration for Payara Micro
+# Change configuration for Payara Micro
 COPY .gitlab-ci/container/persistence.xml src/main/resources/META-INF/persistence.xml
 COPY .gitlab-ci/container/orm.xml src/main/resources/META-INF/orm.xml
 RUN find src/main/java -type f -name "*.java" -exec sed -i 's|lookup = "java:/FirmaDigitalDS"|lookup = "java/FirmaDigitalDS"|g' {} +
+COPY .gitlab-ci/container/SecurityProviderInitializer.java src/main/java/ec/gob/firmadigital/servicio/SecurityProviderInitializer.java
 
 # Build the application artifact
 RUN --mount=type=cache,target=/root/.m2/repository \
