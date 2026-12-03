@@ -54,9 +54,8 @@ build_and_push:
   script:
     - cp "$INTERNAL_CA_CERT" ./.gitlab-ci/variables/main-domain.pem
     - cp "$OLD_INTERNAL_CA_CERT" ./.gitlab-ci/variables/old-main-domain.pem
-    - export MAVEN_USERNAME=$MAVEN_USERNAME
-    - export MAVEN_PASSWORD=$MAVEN_PASSWORD
-    - envsubst < .gitlab-ci/variables/settings.xml.template > .gitlab-ci/variables/settings.xml
+    - export MAVEN_PASSWORD=$CI_JOB_TOKEN
+    - envsubst < .gitlab-ci/variables/ci-settings.xml.template > .gitlab-ci/variables/settings.xml
     - buildah info | grep -i graphDriverName || true
     - |
       buildah build --format docker \

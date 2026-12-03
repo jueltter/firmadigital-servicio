@@ -2,8 +2,8 @@
   <servers>
     <server>
       <id>gitlab-maven</id>
-      <username>$MAVEN_USERNAME</username> 
-      <password>$MAVEN_PASSWORD</password>
+      <username>your-maven-user</username> 
+      <password>your-maven-password</password>
     </server>
   </servers>
 </settings>
