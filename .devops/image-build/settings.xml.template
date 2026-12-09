@@ -1,0 +1,9 @@
+<settings>
+  <servers>
+    <server>
+      <id>maven-repository</id>
+      <username>your-maven-user</username> 
+      <password>your-maven-password</password>
+    </server>
+  </servers>
+</settings>
