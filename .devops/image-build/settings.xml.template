@@ -2,8 +2,8 @@
   <servers>
     <server>
       <id>maven-repository</id>
-      <username>your-maven-user</username> 
-      <password>your-maven-password</password>
+      <username>${MAVEN_USERNAME}</username> 
+      <password>${MAVEN_TOKEN}</password>
     </server>
   </servers>
 </settings>

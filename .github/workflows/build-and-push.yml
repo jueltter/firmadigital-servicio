@@ -74,7 +74,7 @@ jobs:
           MAVEN_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           envsubst '${MAVEN_USERNAME} ${MAVEN_TOKEN}' \
-            < .devops/image-build/settings.template.xml \
+            < .devops/image-build/settings.xml.template \
             > "${RUNNER_TEMP}/settings.xml"
           chmod 600 "${RUNNER_TEMP}/settings.xml"
 
