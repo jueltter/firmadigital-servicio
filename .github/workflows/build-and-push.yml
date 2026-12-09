@@ -1,0 +1,100 @@
+name: Build and Push Docker Image
+
+on:
+  push:
+    tags:
+      # Broad glob pre-filter; exact release, rebuild, and RC regexes are enforced in the validate job
+      - '[0-9]*.[0-9]*.[0-9]*'
+
+permissions: {}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      push_latest: ${{ steps.check.outputs.push_latest }}
+    steps:
+      - name: Validate tag format
+        id: check
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          RELEASE_OR_REBUILD_REGEX='^[0-9]+\.[0-9]+\.[0-9]+(-r[0-9]+)?$'
+          CANDIDATE_REGEX='^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$'
+
+          if [[ "$TAG_NAME" =~ $RELEASE_OR_REBUILD_REGEX ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "push_latest=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG_NAME" =~ $CANDIDATE_REGEX ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "push_latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Tag '$TAG_NAME' does not match release, rebuild, or candidate regex. Skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "push_latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build_and_push:
+    needs: validate
+    if: needs.validate.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout repository and submodule
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+          # If minka-firmadigital-servicio is a private repository, uncomment and provide a PAT or GitHub App token:
+          # token: ${{ secrets.SUBMODULE_TOKEN }}
+
+      - name: Generate Docker Hub tags
+        id: tags
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          IMAGE_REPO: firmadigital-servicio
+          IMAGE_TAG: ${{ github.ref_name }}
+          PUSH_LATEST: ${{ needs.validate.outputs.push_latest }}
+        run: |
+          IMAGE_NAME="${DOCKERHUB_USERNAME,,}/${IMAGE_REPO}"
+          if [[ "$PUSH_LATEST" == "true" ]]; then
+            echo "list=${IMAGE_NAME}:${IMAGE_TAG},${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "list=${IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Render Maven settings outside the build context
+        env:
+          MAVEN_USERNAME: ${{ github.actor }}
+          # Use secrets.GITHUB_TOKEN if the dependency repository is public.
+          # If the dependency repository is private, replace this with a classic PAT secret containing read:packages:
+          # MAVEN_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN }}
+          MAVEN_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          envsubst '${MAVEN_USERNAME} ${MAVEN_TOKEN}' \
+            < .devops/image-build/settings.template.xml \
+            > "${RUNNER_TEMP}/settings.xml"
+          chmod 600 "${RUNNER_TEMP}/settings.xml"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.list }}
+          secret-files: |
+            maven-settings=${{ runner.temp }}/settings.xml
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
